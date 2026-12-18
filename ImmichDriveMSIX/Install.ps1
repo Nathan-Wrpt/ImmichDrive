@@ -59,6 +59,16 @@ if ($dependency) {
     }
 }
 
+# An update while ImmichDrive runs in the tray fails with 0x80073D02 unless Windows may close it first;
+# reopen it afterwards so the drive comes back online.
+$wasInstalled = [bool](Get-AppxPackage -Name "ImmichDrive")
 Write-Host "Installing $($msix.Name)..."
-Add-AppxPackage -Path $msix.FullName -ForceUpdateFromAnyVersion
-Write-Host "Done. Open ImmichDrive from the Start menu, then enter your Immich server URL and API key."
+Add-AppxPackage -Path $msix.FullName -ForceUpdateFromAnyVersion -ForceApplicationShutdown
+
+$installedApp = Get-AppxPackage -Name "ImmichDrive" | Select-Object -First 1
+if ($wasInstalled -and $installedApp) {
+    Start-Process "shell:AppsFolder\$($installedApp.PackageFamilyName)!App"
+    Write-Host "Done. ImmichDrive $($installedApp.Version) is installed and running; your settings were kept."
+} else {
+    Write-Host "Done. Open ImmichDrive from the Start menu, then enter your Immich server URL and API key."
+}
