@@ -122,7 +122,9 @@ jobs:
           if ($buildExit -ne 0) { Write-Error "build-msix failed"; exit 1 }
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Fork (Nathan-Wrpt/ImmichDrive): this job writes upstream's Store-only release body; the fork's
+    # releases are made by hand with the sideload assets (docs/packaging.md), so skip it here.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Dynamic-Solutions-Canada/immich-drive'
     # No artifact passes between the jobs any more, but the dependency stays: a tag should not
     # get a release if the package it names does not build.
     needs: build

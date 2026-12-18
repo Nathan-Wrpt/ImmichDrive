@@ -55,6 +55,8 @@ concurrency:
 
 jobs:
   publish:
+    # Fork (Nathan-Wrpt/ImmichDrive): the Store listing belongs to upstream; never run here.
+    if: github.repository == 'Dynamic-Solutions-Canada/immich-drive'
     uses: Dynamic-Solutions-Canada/winui-app-kit/.github/workflows/store-publish.yml@v5.0.0
     with:
       store_product_id: 9MWC6165N7DH
