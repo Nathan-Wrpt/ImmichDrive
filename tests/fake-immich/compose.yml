@@ -1,0 +1,22 @@
+# The fake Immich server for ImmichDrive's VM checks (README.md). It listens on this machine's loopback
+# only; vm-link.sh carries it into a test VM through an SSH reverse tunnel, so the guest reaches it at
+# its own 127.0.0.1 and nothing is published beyond this machine.
+#   docker compose -f tests/fake-immich/compose.yml up -d
+#   tests/fake-immich/vm-link.sh forward win10        # or win11
+#   docker compose -f tests/fake-immich/compose.yml down
+name: fake-immich
+services:
+  fake-immich:
+    # Current stable slim image, checked 2026-11-17; check Docker Hub before bumping.
+    image: python:3.15.2-slim
+    container_name: fake-immich
+    command: ["python3", "-I", "/app/fake_immich.py", "--port", "2283", "--key", "test-key",
+              "--fail-thumbnail", "asset-0007"]
+    volumes:
+      - ./fake_immich.py:/app/fake_immich.py:ro
+    read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    ports:
+      - 127.0.0.1:2283:2283
+    restart: "no"

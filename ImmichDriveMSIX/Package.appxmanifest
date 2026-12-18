@@ -21,17 +21,28 @@
 
   <Properties>
     <DisplayName>ImmichDrive</DisplayName>
-    <PublisherDisplayName>Dynamic Solutions Canada</PublisherDisplayName>
+    <PublisherDisplayName>Dynamic Solutions (CA)</PublisherDisplayName>
     <Logo>Images\StoreLogo.png</Logo>
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
-    <PackageDependency Name="Microsoft.WindowsAppRuntime.1.8" MinVersion="8000.770.947.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+    <!-- Windows 10 22H2 with updates from October 2024 or later (KB5044273, build 19045.5011): .NET 10
+         turns on CET shadow stacks, and earlier Windows 10 builds stop it at startup ("Your Windows
+         doesn't fully support CET"). See docs/development.md, "Compatibility verification". -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19045.5011" MaxVersionTested="10.0.26100.0" />
+    <PackageDependency Name="Microsoft.WindowsAppRuntime.2" MinVersion="2.7.0.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
   </Dependencies>
 
   <Resources>
     <Resource Language="en-US" />
+    <Resource Language="en-CA" />
+    <Resource Language="es-ES" />
+    <Resource Language="fr-FR" />
+    <Resource Language="fr-CA" />
+    <Resource Language="de-DE" />
+    <Resource Language="zh-CN" />
+    <Resource Language="pt-BR" />
+    <Resource Language="ja-JP" />
   </Resources>
 
   <Applications>
@@ -43,7 +54,7 @@
         BackgroundColor="transparent"
         Square150x150Logo="Images\Square150x150Logo.png"
         Square44x44Logo="Images\Square44x44Logo.png"
-        Description="Your Immich photo library as a native Windows cloud drive - browse by date, with thumbnails, without filling up your disk.">
+        Description="ms-resource:Resources/AppDescription">
         <uap:SplashScreen Image="Images\SplashScreen.png" />
       </uap:VisualElements>
 
@@ -69,7 +80,7 @@
         </uap5:Extension>
 
         <!-- Associate the thumbnail provider with our CLOUD placeholder files only (scoped to the
-             sync root — does NOT override the system thumbnailer for other files). The schema's
+             sync root; does NOT override the system thumbnailer for other files). The schema's
              xs:all makes the sibling handlers required, but their Clsid is optional, so the ones
              we don't implement are present-but-empty (the shell treats them as absent). Only
              ThumbnailProviderHandler carries a real CLSID. -->

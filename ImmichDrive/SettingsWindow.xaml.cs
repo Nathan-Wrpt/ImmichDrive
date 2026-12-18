@@ -1,169 +1,166 @@
+using ImmichDrive.Classes;
 using ImmichDrive.Classes.Settings;
 using ImmichDrive.Pages;
-using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
-using System.IO;
-using System.Linq;
-using WinRT.Interop;
-using static ImmichDrive.Classes.NativeMethods;
+using WinUIAppKit.Localization;
+using WinUIAppKit.Pages;
+using WinUIAppKit.Windowing;
 
 namespace ImmichDrive;
 
-/// <summary>The on-demand settings window (the app's only visible window).</summary>
+/// <summary>
+/// The on-demand settings window (the app's only visible window), hosted in the kit's
+/// <see cref="SettingsShell"/> (UI-1, UI-2): Home, Connection, Settings and About. One
+/// instance at a time.
+/// </summary>
 public sealed partial class SettingsWindow : Window
 {
-    private static SettingsWindow? instance;
-    private IntPtr _hIconSmall, _hIconBig;
+    /// <summary>The Home page's navigation tag.</summary>
+    public const string HomeTag = "home";
+
+    /// <summary>The Connection page's navigation tag.</summary>
+    public const string ConnectionTag = "connection";
+
+    private static SettingsWindow? _instance;
 
     public SettingsWindow()
     {
-        if (instance != null)
+        if (_instance != null)
         {
-            SetForegroundWindow(WindowNative.GetWindowHandle(instance));
+            WindowChrome.BringToFront(_instance);
             Close();
             return;
         }
 
         InitializeComponent();
-        instance = this;
+        _instance = this;
 
-        SystemBackdrop = new MicaBackdrop();
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
+        // Mica, the title bar, the window icon, the saved placement and the app's theme (kit).
+        Shell.Caption = "ImmichDrive";
+        Shell.IconPngPath = App.IconImagePath;
+        WindowChrome.SetUpSettingsWindow(this, Shell.TitleBar, App.IconPath, SettingsManager.Current.SettingsWindowPlacement);
 
-        var hwnd = WindowNative.GetWindowHandle(this);
-        var wndId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
-        var appWindow = AppWindow.GetFromWindowId(wndId);
+        BuildMenu();
+        HideOtherAppsItem();
+        Shell.PageSelected += OnPageSelected;
+        Shell.Select(HomeTag);
 
-        string iconPath = App.IconPath;
-        if (File.Exists(iconPath))
-        {
-            ApplyWindowIcon(hwnd, iconPath);
-            SetAppWindowIcon(appWindow, iconPath);
-            LoadTitleBarIcon(iconPath);
-        }
-
-        uint dpi = GetDpiForWindow(hwnd);
-        double scale = dpi / 96.0;
-        var settings = SettingsManager.Current;
-
-        if (settings.SettingsWindowWidth > 0 && settings.SettingsWindowHeight > 0)
-        {
-            appWindow.Resize(new global::Windows.Graphics.SizeInt32(settings.SettingsWindowWidth, settings.SettingsWindowHeight));
-            appWindow.Move(new global::Windows.Graphics.PointInt32(settings.SettingsWindowX, settings.SettingsWindowY));
-        }
-        else
-        {
-            int width = (int)(820 * scale), height = (int)(680 * scale);
-            appWindow.Resize(new global::Windows.Graphics.SizeInt32(width, height));
-            GetCursorPos(out var cursorPt);
-            var monitor = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
-            var mi = new MONITORINFOEX { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<MONITORINFOEX>() };
-            if (GetMonitorInfo(monitor, ref mi))
-            {
-                int cx = mi.rcWork.Left + (mi.rcWork.Right - mi.rcWork.Left - width) / 2;
-                int cy = mi.rcWork.Top + (mi.rcWork.Bottom - mi.rcWork.Top - height) / 2;
-                appWindow.Move(new global::Windows.Graphics.PointInt32(cx, cy));
-            }
-        }
-
-        RootNavigation.SelectedItem = RootNavigation.MenuItems[0];
-        ContentFrame.Navigate(typeof(HomePage));
-        Classes.ThemeManager.ApplySavedTheme(this);
-
-        Activated += (s, e) =>
-        {
-            if (_hIconBig != IntPtr.Zero)
-            {
-                var h = WindowNative.GetWindowHandle(this);
-                SendMessage(h, WM_SETICON, new IntPtr(ICON_SMALL), _hIconSmall);
-                SendMessage(h, WM_SETICON, new IntPtr(ICON_BIG), _hIconBig);
-            }
-        };
-
+        UiText.Changed += OnLanguageChanged;
         Closed += SettingsWindow_Closed;
     }
 
-    public static SettingsWindow? GetCurrent() => instance;
+    /// <summary>The open settings window, or null when it is closed.</summary>
+    public static SettingsWindow? GetCurrent() => _instance;
 
-    public void NavigateTo(Type pageType)
+    /// <summary>
+    /// Shows the page with <paramref name="tag"/>: <see cref="HomeTag"/>, <see cref="ConnectionTag"/>
+    /// or the shell's <see cref="SettingsShell.SettingsTag"/>. Safe before the window has loaded.
+    /// </summary>
+    public void Select(string tag) => Shell.Select(tag);
+
+    /// <summary>
+    /// Fork (Nathan-Wrpt/ImmichDrive): drop the kit's fixed "Our other apps" footer item. The kit
+    /// exposes no switch for it, so remove it from the shell's NavigationView directly.
+    /// </summary>
+    private void HideOtherAppsItem()
     {
-        ContentFrame.Navigate(pageType);
-        if (pageType == typeof(SettingsPage))
+        if ((Shell.Content as Panel)?.Children.OfType<NavigationView>().FirstOrDefault() is not { } nav)
         {
-            RootNavigation.SelectedItem = RootNavigation.SettingsItem;
             return;
         }
-        foreach (var item in RootNavigation.MenuItems.OfType<NavigationViewItem>())
-            if (item.Tag is string tag && GetPageTypeFromTag(tag) == pageType) { RootNavigation.SelectedItem = item; return; }
-        foreach (var item in RootNavigation.FooterMenuItems.OfType<NavigationViewItem>())
-            if (item.Tag is string tag && GetPageTypeFromTag(tag) == pageType) { RootNavigation.SelectedItem = item; return; }
+
+        var item = nav.FooterMenuItems.OfType<NavigationViewItem>()
+            .FirstOrDefault(i => (i.Tag as string) == SettingsShell.OtherAppsTag);
+        if (item is not null)
+        {
+            nav.FooterMenuItems.Remove(item);
+        }
     }
 
-    private void RootNavigation_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    /// <summary>The app's own items, main content first (UI-2); the shell owns Settings and the footer.</summary>
+    private void BuildMenu()
     {
-        Type? pageType = args.IsSettingsSelected
-            ? typeof(SettingsPage)
-            : (args.SelectedItem as NavigationViewItem)?.Tag is string tag ? GetPageTypeFromTag(tag) : null;
-        if (pageType == null || ContentFrame.Content?.GetType() == pageType) return;
-        ContentFrame.Navigate(pageType);
+        Shell.MenuItems.Clear();
+        Shell.MenuItems.Add(CreateNavItem(HomeTag, "nav.home", "", "NavHome"));
+        Shell.MenuItems.Add(CreateNavItem(ConnectionTag, "nav.connection", "", "NavConnection"));
     }
 
-    private static Type? GetPageTypeFromTag(string tag) => tag switch
+    /// <summary>
+    /// One navigation item built in code. It gets an automation ID because, unlike XAML elements, it
+    /// has no <c>x:Name</c> to supply one, and UI automation (the Store screenshot capture) must find it
+    /// by something that does not change with the interface language.
+    /// </summary>
+    /// <param name="tag">The page's navigation tag.</param>
+    /// <param name="textKey">The wording catalog key of its label.</param>
+    /// <param name="glyph">The Segoe Fluent Icons glyph.</param>
+    /// <param name="automationId">The language-independent automation ID.</param>
+    private static NavigationViewItem CreateNavItem(string tag, string textKey, string glyph, string automationId)
     {
-        "HomePage" => typeof(HomePage),
-        "ConnectionPage" => typeof(ConnectionPage),
-        "SettingsPage" => typeof(SettingsPage),
-        "AboutPage" => typeof(AboutPage),
-        _ => null
+        var item = new NavigationViewItem
+        {
+            Content = UiText.Get(textKey),
+            Tag = tag,
+            Icon = new FontIcon { Glyph = glyph },
+        };
+        AutomationProperties.SetAutomationId(item, automationId);
+        return item;
+    }
+
+    /// <summary>
+    /// The language changed: the shell relabels its own items, but these are built in code, so relabel
+    /// them in place (rebuilding would drop the selection).
+    /// </summary>
+    private void OnLanguageChanged()
+    {
+        foreach (var item in Shell.MenuItems.OfType<NavigationViewItem>())
+        {
+            item.Content = item.Tag switch
+            {
+                HomeTag => UiText.Get("nav.home"),
+                ConnectionTag => UiText.Get("nav.connection"),
+                _ => item.Content,
+            };
+        }
+    }
+
+    /// <summary>Shows the page for the selected item, unless it is already showing.</summary>
+    private void OnPageSelected(string tag)
+    {
+        var (page, parameter) = PageFor(tag);
+        if (Shell.ContentFrame.Content?.GetType() == page)
+        {
+            return;
+        }
+
+        Shell.ContentFrame.Navigate(page, parameter);
+    }
+
+    /// <summary>
+    /// The page for a navigation tag, and its parameter: the kit's About page takes the app's
+    /// <see cref="AboutInfo"/>, built fresh so it reads the current language.
+    /// </summary>
+    private static (Type Page, object? Parameter) PageFor(string tag) => tag switch
+    {
+        SettingsShell.SettingsTag => (typeof(SettingsPage), null),
+        SettingsShell.AboutTag => (typeof(AboutPage), AboutContent.Create()),
+        SettingsShell.OtherAppsTag => (typeof(TechnicallyReal.Promo.PromotedAppsPage), null),
+        ConnectionTag => (typeof(ConnectionPage), null),
+        _ => (typeof(HomePage), null),
     };
-
-    private static void SetAppWindowIcon(AppWindow appWindow, string icoPath)
-    {
-        var hIcon = LoadImage(IntPtr.Zero, icoPath, IMAGE_ICON, 64, 64, LR_LOADFROMFILE);
-        if (hIcon == IntPtr.Zero) return;
-        try { appWindow.SetIcon(Microsoft.UI.Win32Interop.GetIconIdFromIcon(hIcon)); }
-        finally { DestroyIcon(hIcon); }
-    }
-
-    private void ApplyWindowIcon(IntPtr hwnd, string icoPath)
-    {
-        if (_hIconSmall != IntPtr.Zero) { DestroyIcon(_hIconSmall); _hIconSmall = IntPtr.Zero; }
-        if (_hIconBig != IntPtr.Zero) { DestroyIcon(_hIconBig); _hIconBig = IntPtr.Zero; }
-        // Load generous sizes so the shell downscales (crisp) at any DPI rather than upscaling a
-        // 16/32 frame: small is drawn at 16*scale, big (taskbar/alt-tab) at 32*scale.
-        _hIconSmall = LoadImage(IntPtr.Zero, icoPath, IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
-        _hIconBig = LoadImage(IntPtr.Zero, icoPath, IMAGE_ICON, 64, 64, LR_LOADFROMFILE);
-        if (_hIconSmall != IntPtr.Zero) SendMessage(hwnd, WM_SETICON, new IntPtr(ICON_SMALL), _hIconSmall);
-        if (_hIconBig != IntPtr.Zero) SendMessage(hwnd, WM_SETICON, new IntPtr(ICON_BIG), _hIconBig);
-    }
-
-    private void LoadTitleBarIcon(string icoPath)
-    {
-        // Use the high-res PNG (not the .ico) so it scales down crisply to the 16px title bar.
-        try { TitleBarIcon.Source = new BitmapImage(new Uri(App.IconImagePath)); }
-        catch { /* leave empty */ }
-    }
 
     private void SettingsWindow_Closed(object sender, WindowEventArgs e)
     {
-        var hwnd = WindowNative.GetWindowHandle(this);
-        var wndId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
-        var appWindow = AppWindow.GetFromWindowId(wndId);
-        var settings = SettingsManager.Current;
+        UiText.Changed -= OnLanguageChanged;
 
-        bool isMaximized = appWindow.Presenter is OverlappedPresenter p && p.State == OverlappedPresenterState.Maximized;
-        if (!isMaximized)
+        // Null when minimized or maximized, so an odd normal size is never saved.
+        if (WindowChrome.CapturePlacement(this) is { } placement)
         {
-            settings.SettingsWindowX = appWindow.Position.X;
-            settings.SettingsWindowY = appWindow.Position.Y;
-            settings.SettingsWindowWidth = appWindow.Size.Width;
-            settings.SettingsWindowHeight = appWindow.Size.Height;
+            SettingsManager.Current.SettingsWindowPlacement = placement;
         }
+
         SettingsManager.SaveSettings();
-        instance = null;
+        _instance = null;
     }
 }

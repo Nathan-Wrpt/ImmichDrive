@@ -1,0 +1,4 @@
+<Project>
+  <!-- SDK and runtime security floors and the shared NLog config, from winui-app-kit (PLAT-3). -->
+  <Import Project="$(MSBuildThisFileDirectory)external/winui-app-kit/build/WinUIAppKit.targets" />
+</Project>

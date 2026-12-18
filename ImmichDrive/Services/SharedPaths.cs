@@ -7,11 +7,11 @@ namespace ImmichDrive.Services;
 /// thumbnail shell extension. When the app is packaged (MSIX) <b>both</b> <c>%AppData%</c> and
 /// <c>%LocalAppData%</c> are redirected per-package into <c>…\Packages\&lt;family&gt;\LocalCache\…</c>,
 /// so each package keeps its own data dir. The app drops a breadcrumb at a <b>fixed, never-redirected</b>
-/// machine location — <c>C:\ProgramData\ImmichDrive\location.txt</c> — pointing at its real (redirected)
+/// machine location (<c>C:\ProgramData\ImmichDrive\location.txt</c>) pointing at its real (redirected)
 /// data dir; the thumbnail process reads it from there regardless of whether the shell launched it with
 /// package identity. (An earlier version used <c>%LocalAppData%</c>, which is itself redirected, so the
 /// breadcrumb was invisible across identities and thumbnails silently failed.)
-/// WinUI-free and trim-safe — linked into the thumbnail extension.
+/// WinUI-free and trim-safe; linked into the thumbnail extension.
 /// </summary>
 public static class SharedPaths
 {
@@ -37,7 +37,10 @@ public static class SharedPaths
                 if (File.Exists(BreadcrumbPath))
                 {
                     string dir = File.ReadAllText(BreadcrumbPath).Trim();
-                    if (dir.Length > 0 && Directory.Exists(dir)) return dir;
+                    if (dir.Length > 0 && Directory.Exists(dir))
+                    {
+                        return dir;
+                    }
                 }
             }
             catch { /* fall through to default */ }
@@ -47,6 +50,21 @@ public static class SharedPaths
 
     public static string SettingsFilePath => Path.Combine(DataDir, "settings.json");
     public static string IndexDbPath => Path.Combine(DataDir, "index.db");
+
+    /// <summary>
+    /// Deletes the thumbnail provider's old log, <c>C:\ProgramData\ImmichDrive\thumb.log</c>. Versions
+    /// before FIX-063 wrote it there uncapped, with full photo paths, and uninstall left it behind; the
+    /// provider now logs to the data folder instead. Safe to call on every launch: once the file is gone
+    /// this does nothing. Never throws.
+    /// </summary>
+    public static void DeleteLegacyThumbnailLog()
+    {
+        try
+        {
+            File.Delete(Path.Combine(BreadcrumbDir, "thumb.log"));
+        }
+        catch { /* best effort: a locked or protected file is tried again next launch */ }
+    }
 
     /// <summary>Called once at app startup to record where this (possibly packaged) process stores data.</summary>
     public static void WriteBreadcrumb()

@@ -2,18 +2,19 @@ using ImmichDrive.Classes.Settings;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
+using WinUIAppKit.Localization;
 
 namespace ImmichDrive.Services;
 
 public enum DriveStatus
 {
-    /// <summary>Not running — never connected this session, or the user disconnected it.</summary>
+    /// <summary>Not running: never connected this session, or the user disconnected it.</summary>
     Disconnected,
     /// <summary>Bringing the drive up.</summary>
     Connecting,
     /// <summary>Live: the sync root is mounted and the server answers.</summary>
     Online,
-    /// <summary>The server can't be reached right now. Deliberately passive — the tray icon goes
+    /// <summary>The server can't be reached right now. Deliberately passive: the tray icon goes
     /// muted and a watchdog retries quietly; nothing pops up and nothing plays a sound.</summary>
     Offline,
     /// <summary>Something the user has to fix (rejected API key, registration failure).</summary>
@@ -55,10 +56,10 @@ public sealed class DriveManager
     private Timer? _slowTimer;
     private UploadService? _upload;
     private PinHydrationService? _pins;
-    private string? _populateIssue;
+    private LocalizedMessage? _populateIssue;
 
     // Offline watchdog: while the server is unreachable we stop polling the timeline and instead
-    // re-probe on a backing-off schedule until it answers again. Passive by design — no balloon,
+    // re-probe on a backing-off schedule until it answers again. Passive by design: no balloon,
     // no sound, no dialog; the tray icon and the flyout are the only signals.
     private static readonly int[] WatchdogSteps = [30, 60, 120, 300]; // seconds between probes
     private Timer? _watchdogTimer;
@@ -66,13 +67,18 @@ public sealed class DriveManager
     private readonly SemaphoreSlim _probeLock = new(1, 1);
     private string? _connectedAs;
 
+    /// <summary>The areas Immich has refused on this connection, so each is logged once.</summary>
+    private readonly HashSet<string> _refusedAreas = [];
+
     public DriveStatus Status { get; private set; } = DriveStatus.Disconnected;
-    public string? StatusDetail { get; private set; }
+    /// <summary>The detail behind <see cref="Status"/>, rendered in the current language when shown.</summary>
+    public LocalizedMessage? StatusDetail { get; private set; }
     public (int Done, int Total) Progress { get; private set; }
     public (int Done, int Total, bool Active) PinProgress => _pins?.Progress ?? default;
     public bool IsPopulating { get; private set; }
-    public string? SyncIssue => _populateIssue ?? (_pins?.HasFailures == true
-        ? "Some pinned photos could not be downloaded. Retrying in the background."
+    /// <summary>Why some photos are missing while the drive is otherwise online, or null.</summary>
+    public LocalizedMessage? SyncIssue => _populateIssue ?? (_pins?.HasFailures == true
+        ? new LocalizedMessage("drive.pin-issue")
         : null);
 
     /// <summary>When the server last answered us, or <see cref="DateTimeOffset.MinValue"/> if it never has
@@ -88,16 +94,19 @@ public sealed class DriveManager
     /// <summary>Raised (on a thread-pool thread) whenever Status/Progress changes.</summary>
     public event Action? StatusChanged;
 
-    private void Set(DriveStatus status, string? detail = null)
+    private void Set(DriveStatus status, LocalizedMessage? detail = null)
     {
         Status = status;
         StatusDetail = detail;
         StatusChanged?.Invoke();
     }
 
+    /// <summary>The status detail for a key Immich refused; names the permission every key needs.</summary>
+    private static LocalizedMessage KeyRejected() => new("drive.key-rejected", ("permission", "user.read"));
+
     public bool IsConfigured =>
         !string.IsNullOrWhiteSpace(SettingsManager.Current.ServerUrl) &&
-        !string.IsNullOrWhiteSpace(SettingsManager.Current.ApiKey);
+        !string.IsNullOrWhiteSpace(ApiKeyStore.ApiKey);
 
     /// <summary>Connects (or reconnects) the drive using the current settings.</summary>
     public Task ConnectAsync() => ConnectAsync(announce: true);
@@ -110,23 +119,32 @@ public sealed class DriveManager
     private async Task ConnectAsync(bool announce)
     {
         var s = SettingsManager.Current;
-        if (string.IsNullOrWhiteSpace(s.ServerUrl) || string.IsNullOrWhiteSpace(s.ApiKey))
+        string apiKey = ApiKeyStore.ApiKey;
+        if (string.IsNullOrWhiteSpace(s.ServerUrl) || string.IsNullOrWhiteSpace(apiKey))
         {
             StopWatchdog();
-            Set(DriveStatus.Disconnected, "Not configured");
+
+            // A saved key that no longer decrypts (restored profile, other Windows user) needs a
+            // different instruction from a drive that was simply never set up.
+            var detail = new LocalizedMessage(ApiKeyStore.StoredKeyUnreadable ? "drive.key-unreadable" : "drive.not-configured");
+            Set(DriveStatus.Disconnected, detail);
             return;
         }
 
         try
         {
-            if (announce) Set(DriveStatus.Connecting, "Verifying server…");
+            if (announce)
+            {
+                Set(DriveStatus.Connecting, new LocalizedMessage("drive.verifying"));
+            }
+
             SharedPaths.WriteBreadcrumb();
 
             // Finish any retire that a previous session started but didn't complete (app quit mid-delete).
             _ = Task.Run(CleanUpPendingRetirements);
 
             // Tear down any previous provider first. On a reconnect where the user changed the folder
-            // without disconnecting, its cfapi connection still holds the old root — releasing it here
+            // without disconnecting, its cfapi connection still holds the old root; releasing it here
             // lets us re-register and retire the old folder without racing a live connection.
             _provider?.Disconnect();
             _provider?.Dispose();
@@ -136,14 +154,32 @@ public sealed class DriveManager
             _pins?.Dispose();
             _pins = null;
 
+            // A client certificate whose key would prompt (password, PIN) or cannot be used is refused
+            // here, before anything presents it: Explorer's thumbnails would raise a prompt each.
+            string thumbprint = s.ClientCertificateThumbprint;
+            if (await Task.Run(() => ClientCertificateKeyCheck.Verify(thumbprint)) is { } certificateProblem)
+            {
+                StopWatchdog();
+                Set(DriveStatus.Error, certificateProblem);
+                return;
+            }
+
             _client?.Dispose();
-            _client = new ImmichClient(s.ServerUrl, s.ApiKey);
+            lock (_refusedAreas)
+            {
+                _refusedAreas.Clear();   // a new connection may have a key with other permissions
+            }
+
+            _client = new ImmichClient(s.ServerUrl, apiKey, clientCertificateThumbprint: thumbprint)
+            {
+                AreaRefused = NoteAreaRefused,
+            };
             var (reachability, who) = await _client.ProbeAsync();
             if (reachability == ImmichReachability.Unauthorized)
             {
                 // The user has to fix this, so don't burn retries on it.
                 StopWatchdog();
-                Set(DriveStatus.Error, "Immich rejected the API key — update it in Settings");
+                Set(DriveStatus.Error, KeyRejected());
                 return;
             }
             if (reachability != ImmichReachability.Ok)
@@ -160,27 +196,34 @@ public sealed class DriveManager
             string syncRoot = s.EffectiveSyncRootPath;
             string icon = ResolveStableIcon();
             // Non-destructive: register only if not already registered. (We do NOT re-register on
-            // every version — unregister-then-register churn was failing with 0x80070005 and
+            // every version: unregister-then-register churn was failing with 0x80070005 and
             // de-placeholdering files. The stable icon path is picked up on the next fresh
             // registration; it no longer depends on the versioned package dir.)
             // Returns the old folder when the user relocated the drive, so we can retire it (the
             // sync-root id is server-derived, so a relocation would otherwise silently strand the old
-            // read-only placeholder tree — the user can't delete it, see the deny ACE in DriveSecurity).
+            // read-only placeholder tree; the user can't delete it, see the deny ACE in DriveSecurity).
             string? retiredPath = await SyncRootService.RegisterAsync(syncRoot, s.ServerUrl, icon);
-            if (retiredPath != null) RetireOldSyncRoot(retiredPath, syncRoot);
+            if (retiredPath != null)
+            {
+                RetireOldSyncRoot(retiredPath, syncRoot);
+            }
 
             // One-time clean rebuild when the on-disk layout/naming revision changes. Carry the old
             // index's metadata forward first so the rebuild re-creates placeholders from known
             // size/name instead of re-enriching the entire library over the network.
             if (s.LayoutVersion != CurrentLayoutVersion)
             {
-                Set(DriveStatus.Connecting, "Updating drive layout…");
+                Set(DriveStatus.Connecting, new LocalizedMessage("drive.updating-layout"));
                 try
                 {
                     var old = new AssetIndex();
                     old.EnsureCreated();
                     var cache = old.BuildMetadataCache();
-                    if (cache.Count > 0) _migrationCache = cache;
+                    if (cache.Count > 0)
+                    {
+                        _migrationCache = cache;
+                    }
+
                     Logger.Info("Layout migration: carried {0} assets' metadata forward", cache.Count);
                 }
                 catch (Exception ex) { Logger.Warn(ex, "Building migration metadata cache failed (will re-enrich)"); }
@@ -205,7 +248,18 @@ public sealed class DriveManager
 
             s.Connected = true;
             SettingsManager.SaveSettings();
-            Set(DriveStatus.Online, $"Connected as {who}");
+            Set(DriveStatus.Online, new LocalizedMessage("drive.connected-as", ("user", who)));
+
+            // The read-only ACE before the first sync: a drive from an older version still carries the
+            // delete-blocking ACE, which would make the sync's prune fail until it is replaced. Checking
+            // a correct ACE is quick; the one-time replacement runs here, off the UI thread.
+            // The folder icon goes first: the ACE denies creating files, so a new drive's desktop.ini
+            // must exist before it applies.
+            await Task.Run(() =>
+            {
+                DriveSecurity.SetFolderIcon(syncRoot, Path.Combine(StableIconDir, "ImmichDrive.ico"));
+                DriveSecurity.EnsureReadOnly(syncRoot);
+            });
 
             // Populate in the background; the drive is usable as buckets land (newest first).
             _populateCts?.Cancel();
@@ -215,11 +269,24 @@ public sealed class DriveManager
             StartAutoRefresh();
             SetUpSecurityAndUpload(syncRoot);
         }
+        catch (ClientCertificateException ex)
+        {
+            // The user has to fix this on the Connection page, so retrying would only repeat it.
+            Logger.Warn("Connect failed: client certificate {0}", ex.Problem);
+            StopWatchdog();
+            Set(DriveStatus.Error, ClientCertificateKeyCheck.Describe(ex.Problem));
+        }
         catch (Exception ex)
         {
             Logger.Error(ex, "Connect failed");
-            if (IsNetworkFailure(ex)) GoOffline();
-            else Set(DriveStatus.Error, ex.Message);
+            if (IsNetworkFailure(ex))
+            {
+                GoOffline();
+            }
+            else
+            {
+                Set(DriveStatus.Error, new LocalizedMessage("drive.failed", ("reason", ex.Message)));
+            }
         }
     }
 
@@ -234,7 +301,11 @@ public sealed class DriveManager
     /// </summary>
     public async Task RetryConnectionAsync()
     {
-        if (IsCheckingConnection || !IsConfigured) return;
+        if (IsCheckingConnection || !IsConfigured)
+        {
+            return;
+        }
+
         IsCheckingConnection = true;
         StatusChanged?.Invoke();
         try
@@ -243,8 +314,14 @@ public sealed class DriveManager
             // Only a mounted-but-unreachable drive can be fixed by a ping. Anything else (including a
             // rejected key the user has just corrected in Settings) needs a connect from scratch, so
             // the client picks up the current settings.
-            if (Status == DriveStatus.Offline && _provider != null && _client != null) await ProbeAsync();
-            else await ConnectAsync();
+            if (Status == DriveStatus.Offline && _provider != null && _client != null)
+            {
+                await ProbeAsync();
+            }
+            else
+            {
+                await ConnectAsync();
+            }
         }
         finally
         {
@@ -256,8 +333,16 @@ public sealed class DriveManager
     /// <summary>Pings the server once and moves the drive between Online and Offline. Never throws.</summary>
     private async Task ProbeAsync()
     {
-        if (_client == null) return;
-        if (!await _probeLock.WaitAsync(0)) return;   // one probe at a time
+        if (_client == null)
+        {
+            return;
+        }
+
+        if (!await _probeLock.WaitAsync(0))
+        {
+            return;   // one probe at a time
+        }
+
         try
         {
             var (reachability, who) = await _client.ProbeAsync();
@@ -268,7 +353,7 @@ public sealed class DriveManager
                     break;
                 case ImmichReachability.Unauthorized:
                     StopWatchdog();   // retrying won't help; the user has to replace the key
-                    Set(DriveStatus.Error, "Immich rejected the API key — update it in Settings");
+                    Set(DriveStatus.Error, KeyRejected());
                     break;
                 default:
                     GoOffline();
@@ -282,29 +367,46 @@ public sealed class DriveManager
     private void NoteServerReachable(string? who = null)
     {
         LastContactUtc = DateTimeOffset.UtcNow;
-        if (who != null) _connectedAs = who;
-        if (Status != DriveStatus.Offline) return;
+        if (who != null)
+        {
+            _connectedAs = who;
+        }
+
+        if (Status != DriveStatus.Offline)
+        {
+            return;
+        }
 
         StopWatchdog();
         Logger.Info("Immich is reachable again");
         if (_provider == null)
         {
-            // We never got the drive up (the server was down at launch) — do the real connect now.
+            // We never got the drive up (the server was down at launch); do the real connect now.
             _ = ConnectAsync(announce: false);
             return;
         }
-        Set(DriveStatus.Online, _connectedAs != null ? $"Connected as {_connectedAs}" : "Connected");
+        Set(DriveStatus.Online, _connectedAs != null
+            ? new LocalizedMessage("drive.connected-as", ("user", _connectedAs))
+            : new LocalizedMessage("drive.connected"));
         _ = RunPopulate(newestOnly: false, skipIfBusy: true, CancellationToken.None);
     }
 
     /// <summary>
     /// A request failed in a way that looks like the server/network is down rather than one bad asset.
-    /// Confirms with a probe before muting the tray — a single failed request shouldn't do that.
+    /// Confirms with a probe before muting the tray: a single failed request shouldn't do that.
     /// </summary>
     private void NoteServerUnreachable(Exception? ex)
     {
-        if (Status != DriveStatus.Online) return;
-        if (!IsNetworkFailure(ex)) return;
+        if (Status != DriveStatus.Online)
+        {
+            return;
+        }
+
+        if (!IsNetworkFailure(ex))
+        {
+            return;
+        }
+
         _ = ProbeAsync();
     }
 
@@ -312,15 +414,19 @@ public sealed class DriveManager
     {
         if (Status != DriveStatus.Offline)
         {
-            Logger.Info("Immich unreachable — going offline, will keep retrying");
-            Set(DriveStatus.Offline, "Can't reach the Immich server");
+            Logger.Info("Immich unreachable; going offline, will keep retrying");
+            Set(DriveStatus.Offline, new LocalizedMessage("drive.unreachable"));
         }
         StartWatchdog();
     }
 
     private void StartWatchdog()
     {
-        if (_watchdogTimer != null) return;
+        if (_watchdogTimer != null)
+        {
+            return;
+        }
+
         _watchdogStep = 0;
         _watchdogTimer = new Timer(_ => _ = OnWatchdogTick(), null,
             TimeSpan.FromSeconds(WatchdogSteps[0]), Timeout.InfiniteTimeSpan);
@@ -337,10 +443,20 @@ public sealed class DriveManager
     {
         // The drive may never have come up (nothing to ping through), in which case retry the
         // whole connect; otherwise a cheap ping is enough.
-        if (_provider != null && _client != null) await ProbeAsync();
-        else await ConnectAsync(announce: false);
+        if (_provider != null && _client != null)
+        {
+            await ProbeAsync();
+        }
+        else
+        {
+            await ConnectAsync(announce: false);
+        }
 
-        if (Status != DriveStatus.Offline) return;   // recovered, or torn down
+        if (Status != DriveStatus.Offline)
+        {
+            return;   // recovered, or torn down
+        }
+
         _watchdogStep = Math.Min(_watchdogStep + 1, WatchdogSteps.Length - 1);
         int next = WatchdogSteps[_watchdogStep];
         Logger.Debug("Still offline; next reachability check in {0}s", next);
@@ -359,9 +475,9 @@ public sealed class DriveManager
     };
 
     /// <summary>
-    /// Applies the read-only deny ACE (per the setting), creates a writable <c>Upload\</c> folder, and
-    /// starts watching it for uploads. ACL work runs off the connect path (icacls over the tree takes a
-    /// few seconds).
+    /// Creates a writable <c>Upload\</c> folder and starts watching it for uploads. ACL work runs off
+    /// the connect path (icacls over the tree takes a few seconds); the folder icon and the read-only
+    /// ACE are set earlier, before the first sync.
     /// </summary>
     private void SetUpSecurityAndUpload(string syncRoot)
     {
@@ -371,12 +487,8 @@ public sealed class DriveManager
         {
             try
             {
-                // The stable desktop.ini normally needs no rewrite. Preserve the existing deny
-                // instead of propagating a remove-and-add ACL cycle over a large library.
-                DriveSecurity.SetFolderIcon(syncRoot, Path.Combine(StableIconDir, "ImmichDrive.ico"));
-
-                DriveSecurity.EnsureReadOnly(syncRoot);         // the drive is always read-only
-                DriveSecurity.EnsureUploadWritable(uploadDir);  // …except the Upload folder
+                // The folder icon and the read-only ACE are set before the first sync (ConnectAsync).
+                DriveSecurity.EnsureUploadWritable(uploadDir);  // the Upload folder stays writable
             }
             catch (Exception ex) { Logger.Warn(ex, "Security setup failed"); }
         });
@@ -403,11 +515,32 @@ public sealed class DriveManager
     /// </summary>
     private async Task RunPopulate(bool newestOnly, bool skipIfBusy, CancellationToken ct)
     {
-        if (_client == null || _index == null) return;
-        if (Status == DriveStatus.Offline) return;   // the watchdog owns recovery while offline
+        if (_client == null || _index == null)
+        {
+            return;
+        }
 
-        if (skipIfBusy) { if (!await _populateLock.WaitAsync(0, ct)) return; }
-        else { await _populateLock.WaitAsync(ct); }
+        if (Status == DriveStatus.Offline)
+        {
+            return;   // the watchdog owns recovery while offline
+        }
+
+        if (Status == DriveStatus.Error)
+        {
+            return;   // e.g. a rejected key: polling can't fix it; Try again or Connect reconnects
+        }
+
+        if (skipIfBusy)
+        {
+            if (!await _populateLock.WaitAsync(0, ct))
+            {
+                return;
+            }
+        }
+        else
+        {
+            await _populateLock.WaitAsync(ct);
+        }
 
         try
         {
@@ -431,7 +564,10 @@ public sealed class DriveManager
                 ct.ThrowIfCancellationRequested();
                 Progress = (result.Processed, result.Processed);
                 if (result.Failures > 0)
-                    _populateIssue = "Some photos could not be synced. Refresh to retry.";
+                {
+                    _populateIssue = new LocalizedMessage("drive.sync-issue");
+                }
+
                 _migrationCache = null; // consumed: the rebuilt index is now authoritative
                 if (result.Failures == 0)
                 {
@@ -442,10 +578,28 @@ public sealed class DriveManager
             NoteServerReachable();   // a completed populate is proof the server is answering
         }
         catch (OperationCanceledException) { }
+        catch (HttpRequestException ex) when (IsKeyRejection(ex))
+        {
+            OnKeyRejectedDuringSync(ex);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+        {
+            // The key lacks a permission the timeline needs: a sync issue, not a reason to stop the
+            // drive, and logged once rather than on every poll.
+            NoteAreaRefused("timeline", (int)ex.StatusCode);
+            if (!newestOnly)
+            {
+                _populateIssue = new LocalizedMessage("drive.sync-issue");
+            }
+        }
         catch (Exception ex)
         {
             Logger.Warn(ex, "Populate failed (newestOnly={0})", newestOnly);
-            if (!newestOnly) _populateIssue = "Some photos could not be synced. Refresh to retry.";
+            if (!newestOnly)
+            {
+                _populateIssue = new LocalizedMessage("drive.sync-issue");
+            }
+
             NoteServerUnreachable(ex);
         }
         finally
@@ -453,6 +607,52 @@ public sealed class DriveManager
             if (!newestOnly) { IsPopulating = false; StatusChanged?.Invoke(); }
             _populateLock.Release();
         }
+    }
+
+    /// <summary>
+    /// True when the server refused the API key itself (401): it was revoked or mistyped. Repeating the
+    /// request can't fix that. A 403 is different: the key lacks one area's permission, so that area
+    /// is skipped (<see cref="NoteAreaRefused"/>) while the rest of the drive keeps working.
+    /// </summary>
+    private static bool IsKeyRejection(HttpRequestException ex) =>
+        ex.StatusCode == System.Net.HttpStatusCode.Unauthorized;
+
+    /// <summary>
+    /// Immich answered one area (albums, partners, the timeline) with an error, usually a 403 for a
+    /// permission the key lacks. Logs it once per area per connection; the area stays empty and the
+    /// rest of the drive keeps syncing.
+    /// </summary>
+    private void NoteAreaRefused(string area, int status)
+    {
+        bool first;
+        lock (_refusedAreas)
+        {
+            first = _refusedAreas.Add(area);
+        }
+
+        if (first)
+        {
+            Logger.Warn("Immich refused {Area} (HTTP {Status}); that part of the drive is skipped. Check the API key's permissions",
+                area, status);
+        }
+    }
+
+    /// <summary>
+    /// Immich refused the key in the middle of a sync. Moves the drive to the "key rejected" error state
+    /// once, logs one line without a stack trace, and lets <see cref="RunPopulate"/> skip the timers'
+    /// polls until the user fixes the key: Try again and Connect reconnect from scratch with the
+    /// current key. Before this, every poll logged the same 401 with a full stack trace.
+    /// </summary>
+    private void OnKeyRejectedDuringSync(HttpRequestException ex)
+    {
+        if (Status == DriveStatus.Error)
+        {
+            return;
+        }
+
+        Logger.Warn("Immich rejected the API key during sync (HTTP {Status}); sync paused until the key is fixed or the connection is retried",
+            (int?)ex.StatusCode);
+        Set(DriveStatus.Error, KeyRejected());
     }
 
     /// <summary>Reports progress in order, including the final update, on the populate thread.</summary>
@@ -464,7 +664,11 @@ public sealed class DriveManager
     /// <summary>Re-runs full population against the server (e.g. tray "Refresh").</summary>
     public void Refresh()
     {
-        if (Status != DriveStatus.Online) return;
+        if (Status != DriveStatus.Online)
+        {
+            return;
+        }
+
         _populateCts?.Cancel();
         _populateCts = new CancellationTokenSource();
         _ = RunPopulate(newestOnly: false, skipIfBusy: false, _populateCts.Token);
@@ -488,8 +692,15 @@ public sealed class DriveManager
             Directory.CreateDirectory(dir);
             string dst = Path.Combine(dir, "ImmichDrive.ico");
             string src = Path.Combine(AppContext.BaseDirectory, "Resources", "ImmichDrive.ico");
-            if (File.Exists(src)) File.Copy(src, dst, overwrite: true);
-            if (File.Exists(dst)) return $"{dst},0";
+            if (File.Exists(src))
+            {
+                File.Copy(src, dst, overwrite: true);
+            }
+
+            if (File.Exists(dst))
+            {
+                return $"{dst},0";
+            }
         }
         catch (Exception ex) { Logger.Warn(ex, "Stable icon copy failed; using exe path"); }
         return $"{Environment.ProcessPath},0";
@@ -499,13 +710,13 @@ public sealed class DriveManager
     /// Retires the previous drive folder after the user relocates the drive to <paramref name="newRoot"/>.
     /// Rescues any not-yet-uploaded files from the old <c>Upload\</c>, then <b>renames the old folder aside</b>
     /// (atomic, same-volume) so it disappears from Explorer immediately, and deletes the renamed tree in the
-    /// background — a large placeholder tree can take a minute-plus to delete, and the user shouldn't watch the
+    /// background: a large placeholder tree can take a minute-plus to delete, and the user shouldn't watch the
     /// old folder linger meanwhile. The renamed path is recorded so an interrupted delete (e.g. the app is quit
     /// mid-retire) is cleaned up on the next launch. Placeholders are local-only, so nothing leaves Immich.
     /// </summary>
     private static void RetireOldSyncRoot(string oldRoot, string newRoot)
     {
-        // Guard against pathological overlaps (new folder nested under old, or vice versa) — deleting
+        // Guard against pathological overlaps (new folder nested under old, or vice versa): deleting
         // the old tree would take the new one with it. Leave it for the user in that case.
         if (IsSameOrNested(oldRoot, newRoot))
         {
@@ -517,9 +728,12 @@ public sealed class DriveManager
         {
             try
             {
-                if (!Directory.Exists(oldRoot)) return;
+                if (!Directory.Exists(oldRoot))
+                {
+                    return;
+                }
 
-                // Lift the read-only deny at the root — it's inherited, so this clears it across the whole
+                // Lift the read-only deny at the root; it's inherited, so this clears it across the whole
                 // tree (no need for a slow recursive icacls grant). Then salvage pending uploads before the
                 // folder moves out from under their paths.
                 DriveSecurity.RemoveReadOnly(oldRoot);
@@ -533,7 +747,10 @@ public sealed class DriveManager
                     try { new DirectoryInfo(oldRoot).Attributes = FileAttributes.Directory; } catch { }
                     string graveyard = oldRoot + ".retiring";
                     if (Directory.Exists(graveyard))
+                    {
                         graveyard = $"{oldRoot}.retiring-{Guid.NewGuid():N}";
+                    }
+
                     Directory.Move(oldRoot, graveyard);
                     target = graveyard;
                     // Hide the renamed-aside folder so it doesn't briefly flash in Explorer before the
@@ -554,14 +771,14 @@ public sealed class DriveManager
 
     // Crash-safe cleanup: the retire records the renamed-aside folder here before deleting it, and clears the
     // entry on success. A leftover (delete interrupted by app exit) is finished on the next launch.
-    private static readonly object _retireLogLock = new();
+    private static readonly object RetireLogLock = new();
     private static string RetireLogPath => Path.Combine(SharedPaths.DataDir, "pending-retire.txt");
 
     private static void RecordPendingRetire(string path)
     {
         try
         {
-            lock (_retireLogLock)
+            lock (RetireLogLock)
             {
                 Directory.CreateDirectory(SharedPaths.DataDir);
                 File.AppendAllText(RetireLogPath, path + Environment.NewLine);
@@ -574,18 +791,30 @@ public sealed class DriveManager
     {
         try
         {
-            lock (_retireLogLock)
+            lock (RetireLogLock)
             {
-                if (!File.Exists(RetireLogPath)) return;
+                if (!File.Exists(RetireLogPath))
+                {
+                    return;
+                }
+
                 var remaining = new List<string>();
                 foreach (var line in File.ReadAllLines(RetireLogPath))
                 {
                     string t = line.Trim();
                     if (t.Length > 0 && !string.Equals(t, path, StringComparison.OrdinalIgnoreCase))
+                    {
                         remaining.Add(t);
+                    }
                 }
-                if (remaining.Count == 0) File.Delete(RetireLogPath);
-                else File.WriteAllLines(RetireLogPath, remaining);
+                if (remaining.Count == 0)
+                {
+                    File.Delete(RetireLogPath);
+                }
+                else
+                {
+                    File.WriteAllLines(RetireLogPath, remaining);
+                }
             }
         }
         catch (Exception ex) { Logger.Warn(ex, "Unrecording pending retire {0} failed", path); }
@@ -596,15 +825,23 @@ public sealed class DriveManager
     private static void CleanUpPendingRetirements()
     {
         string[] pending;
-        lock (_retireLogLock)
+        lock (RetireLogLock)
         {
-            if (!File.Exists(RetireLogPath)) return;
+            if (!File.Exists(RetireLogPath))
+            {
+                return;
+            }
+
             try { pending = File.ReadAllLines(RetireLogPath); } catch { return; }
         }
         foreach (var line in pending)
         {
             string path = line.Trim();
-            if (path.Length == 0) continue;
+            if (path.Length == 0)
+            {
+                continue;
+            }
+
             try
             {
                 if (Directory.Exists(path))
@@ -627,7 +864,11 @@ public sealed class DriveManager
         try
         {
             string oldUpload = Path.Combine(oldRoot, UploadService.UploadFolderName);
-            if (!Directory.Exists(oldUpload)) return;
+            if (!Directory.Exists(oldUpload))
+            {
+                return;
+            }
+
             string newUpload = Path.Combine(newRoot, UploadService.UploadFolderName);
             Directory.CreateDirectory(newUpload);
             foreach (var file in Directory.GetFiles(oldUpload, "*", SearchOption.AllDirectories))
@@ -636,7 +877,10 @@ public sealed class DriveManager
                 {
                     string dest = Path.Combine(newUpload, Path.GetFileName(file));
                     for (int n = 2; File.Exists(dest); n++)
+                    {
                         dest = Path.Combine(newUpload, $"{Path.GetFileNameWithoutExtension(file)} ({n}){Path.GetExtension(file)}");
+                    }
+
                     File.SetAttributes(file, FileAttributes.Normal);
                     File.Move(file, dest);
                     Logger.Info("Rescued pending upload {0} -> {1}", file, dest);
@@ -652,9 +896,15 @@ public sealed class DriveManager
     private static void ClearAttributesRecursive(string root)
     {
         foreach (var f in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+        {
             try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+        }
+
         foreach (var d in Directory.GetDirectories(root, "*", SearchOption.AllDirectories))
+        {
             try { new DirectoryInfo(d).Attributes = FileAttributes.Directory; } catch { }
+        }
+
         try { new DirectoryInfo(root).Attributes = FileAttributes.Directory; } catch { }
     }
 
@@ -682,12 +932,18 @@ public sealed class DriveManager
             {
                 try
                 {
-                    // Our folders are ReadOnly and hold Hidden/System desktop.ini files — clear
+                    // Our folders are ReadOnly and hold Hidden/System desktop.ini files, so clear
                     // attributes before deleting.
                     foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                    {
                         try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+                    }
+
                     foreach (var d in Directory.GetDirectories(dir, "*", SearchOption.AllDirectories))
+                    {
                         try { new DirectoryInfo(d).Attributes = FileAttributes.Directory; } catch { }
+                    }
+
                     new DirectoryInfo(dir).Attributes = FileAttributes.Directory;
                     Directory.Delete(dir, recursive: true);
                 }
@@ -705,16 +961,22 @@ public sealed class DriveManager
         _upload?.Dispose(); _upload = null;
         _pins?.Dispose(); _pins = null;
         if (!string.IsNullOrWhiteSpace(SettingsManager.Current.ServerUrl))
+        {
             try { DriveSecurity.RemoveReadOnly(SettingsManager.Current.EffectiveSyncRootPath); } catch { }
+        }
+
         _populateCts?.Cancel();
         IsPopulating = false;
         _populateIssue = null;
         _provider?.Disconnect();
         _provider = null;
         if (!string.IsNullOrWhiteSpace(SettingsManager.Current.ServerUrl))
+        {
             SyncRootService.Unregister(SettingsManager.Current.ServerUrl);
+        }
+
         SettingsManager.Current.Connected = false;
         SettingsManager.SaveSettings();
-        Set(DriveStatus.Disconnected, "Disconnected");
+        Set(DriveStatus.Disconnected, new LocalizedMessage("drive.disconnected"));
     }
 }

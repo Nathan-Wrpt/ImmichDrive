@@ -75,7 +75,7 @@ public sealed class AssetIndex
         tx.Commit();
     }
 
-    /// <summary>All indexed placeholder rows for an asset (0, 1, or 2 — month + Recent).</summary>
+    /// <summary>All indexed placeholder rows for an asset (0, 1, or 2: month + Recent).</summary>
     public List<(string RelPath, long Size, bool IsVideo)> RowsForAsset(string assetId)
     {
         var list = new List<(string, long, bool)>();
@@ -85,7 +85,10 @@ public sealed class AssetIndex
         cmd.Parameters.AddWithValue("$a", assetId);
         using var r = cmd.ExecuteReader();
         while (r.Read())
+        {
             list.Add((r.GetString(0), r.GetInt64(1), r.GetInt64(2) != 0));
+        }
+
         return list;
     }
 
@@ -134,7 +137,11 @@ public sealed class AssetIndex
         using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT rel_path, asset_id FROM assets;";
         using var r = cmd.ExecuteReader();
-        while (r.Read()) list.Add((r.GetString(0), r.GetString(1)));
+        while (r.Read())
+        {
+            list.Add((r.GetString(0), r.GetString(1)));
+        }
+
         return list;
     }
 
@@ -154,7 +161,11 @@ public sealed class AssetIndex
         {
             string id = r.GetString(0);
             long size = r.GetInt64(1);
-            if (map.TryGetValue(id, out var existing) && existing.Size > 0) continue; // keep the good one
+            if (map.TryGetValue(id, out var existing) && existing.Size > 0)
+            {
+                continue; // keep the good one
+            }
+
             map[id] = (size, r.GetInt64(2) != 0, Path.GetFileName(r.GetString(3)));
         }
         return map;
@@ -169,7 +180,11 @@ public sealed class AssetIndex
         cmd.Parameters.AddWithValue("$lo", lo);
         cmd.Parameters.AddWithValue("$hi", hi);
         using var r = cmd.ExecuteReader();
-        while (r.Read()) list.Add((r.GetString(0), r.GetString(1)));
+        while (r.Read())
+        {
+            list.Add((r.GetString(0), r.GetString(1)));
+        }
+
         return list;
     }
 
@@ -203,14 +218,14 @@ public sealed class AssetIndex
         return (long)(cmd.ExecuteScalar() ?? 0L);
     }
 
-    /// <summary>Deletes the database file (and WAL/SHM) — used for a clean layout migration.</summary>
+    /// <summary>Deletes the database file (and WAL/SHM); used for a clean layout migration.</summary>
     public static void DeleteDatabaseFile(string? dbPath = null)
     {
         string path = dbPath ?? SharedPaths.IndexDbPath;
         SqliteConnection.ClearAllPools();
         foreach (var p in new[] { path, path + "-wal", path + "-shm" })
         {
-            try { if (File.Exists(p)) File.Delete(p); } catch { /* best effort */ }
+            try { if (File.Exists(p)) { File.Delete(p); } } catch { /* best effort */ }
         }
     }
 

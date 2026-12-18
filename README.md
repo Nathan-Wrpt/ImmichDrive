@@ -1,108 +1,95 @@
 <p align="center">
-  <img src="ImmichDrive/Resources/ImmichDrive.png" alt="ImmichDrive" width="128">
+  <img src="assets/generated/icon-256.png" alt="ImmichDrive" width="128">
 </p>
 
 <h1 align="center">ImmichDrive</h1>
 
 <p align="center">
-  Your <a href="https://immich.app">Immich</a> photo library as a native cloud drive in File Explorer — on demand, without storing the photos on your PC.
+  Browse your <a href="https://immich.app">Immich</a> photos and videos in File Explorer, with thumbnails and files that download on demand.
 </p>
 
 <p align="center">
-  <img src="docs/explorer-thumbnails.png" alt="Real thumbnails on demand inside a month folder" width="760">
+  <img src="store-assets/microsoft/screenshots/en-US/00-hero-dark.png" alt="ImmichDrive's name and the headline &quot;Your Immich photos, right in File Explorer.&quot; on a gold panel, beside File Explorer, enlarged, showing the drive's 2026-08 August folder: landscape and seaside photos with real thumbnails, each marked as an online-only file." width="760">
 </p>
 
 <p align="center">
-  <img src="docs/explorer-library.png" alt="The library in File Explorer — by date, plus Albums, Favorites, Partners and Upload" width="760">
+  <img src="store-assets/web/screenshots/01-explorer-library-dark.png" alt="The library in File Explorer: date folders plus Albums, Favorites, Partners and Upload" width="250">
+  &nbsp;
+  <img src="store-assets/web/screenshots/02-home-dark.png" alt="ImmichDrive's Home page in the dark theme: Online, connected as Alex Rivera, the drive folder C:\ImmichDrive with the time it was last updated, and Open drive folder and Refresh buttons." width="250">
+  &nbsp;
+  <img src="store-assets/web/screenshots/03-tray-flyout-dark.png" alt="The system tray flyout showing the drive is up to date" width="250">
 </p>
 
-<p align="center">
-  <img src="docs/home.png" alt="ImmichDrive: connected and online" width="380">
-  &nbsp;&nbsp;
-  <img src="docs/tray-flyout.png" alt="System-tray flyout" width="380">
-</p>
+Take a photo on your phone, let it sync to Immich, and then pick it straight from your computer's file picker, without opening the Immich web app, downloading anything by hand, or filling up your disk. When you open or attach a photo, ImmichDrive fetches just that file and hands it to the app that asked for it, which is ideal for attaching a recent photo to an email, a form or a listing.
+
+## Features
+
+- **On demand:** every photo and video appears as a normal file in Explorer but takes no disk space until you open it.
+- **Organized the way you think about it:** `2026-06 June` date folders, newest first, plus **Albums**, **Favorites** and **Partners** folders that mirror Immich and stay in sync.
+- **Real thumbnails without downloading:** see your photos in Explorer before you open them, with nothing stored on disk.
+- **Upload folder:** drop files into `Upload` and ImmichDrive sends them to your Immich library.
+- **Lives in the tray:** one tray icon shows whether the drive is online or syncing, and opens settings or refreshes the drive.
+- **Reconnects on its own:** if your server is unreachable, the tray icon shows it and ImmichDrive reconnects when the server is back. No pop-ups, no sounds.
 
 ## About this fork
 
-This is a fork of [RyanEwen/ImmichDrive](https://github.com/RyanEwen/ImmichDrive). The upstream
-project is distributed only through the Microsoft Store (as a paid app), and its GitHub releases
-deliberately carry no installable files. This fork exists for one reason: to publish a
-**ready-to-install package** on the [Releases](https://github.com/Nathan-Wrpt/ImmichDrive/releases)
-page, so you can install ImmichDrive without going through the Microsoft Store and without
-setting up a build environment (.NET SDK, Windows SDK tools, signing certificate).
+This is a fork of [Dynamic-Solutions-Canada/immich-drive](https://github.com/Dynamic-Solutions-Canada/immich-drive) (formerly RyanEwen/ImmichDrive). The upstream project is distributed only through the Microsoft Store (as a paid app), and its GitHub releases deliberately carry no installable files. This fork exists for one reason: to publish a **ready-to-install package** on the [Releases](https://github.com/Nathan-Wrpt/ImmichDrive/releases) page, so you can install ImmichDrive without going through the Microsoft Store and without setting up a build environment (.NET SDK, Windows SDK tools, signing certificate).
 
-The code changes from upstream are small: the "Our other apps" page is removed, the About page
-links to this fork, and **Check for updates** looks at this fork's GitHub releases instead of the
-Microsoft Store. Packages are built with the repository's own `build-msix.ps1` and signed with a self-signed certificate, so installing one
-means trusting that certificate on your PC. If you'd rather not, or want to support the
-original author, buy it from the [Microsoft Store](https://apps.microsoft.com/detail/9MWC6165N7DH)
-instead. Redistribution here is noncommercial, as the [license](LICENSE.md) requires; these
-builds are free.
+The code changes from upstream are small: the "Our other apps" page is hidden, the About page links to this fork, and **Check for updates** looks at this fork's GitHub releases instead of the Microsoft Store. Packages are built with the upstream packaging script and signed with a self-signed certificate, so installing one means trusting that certificate on your PC. If you'd rather not, or want to support the original author, buy it from the [Microsoft Store](https://apps.microsoft.com/detail/9MWC6165N7DH) instead. Redistribution here is noncommercial, as the [license](LICENSE) requires; these builds are free.
 
-### Installing from this fork
+## Get it
 
-1. Download `Install.ps1`, `ImmichDrive.cer`, and the `.msix` for your PC (`x64` for most PCs,
-   `ARM64` for Snapdragon/ARM devices) from the latest
-   [release](https://github.com/Nathan-Wrpt/ImmichDrive/releases) into one folder.
-2. Right-click `Install.ps1` → **Run with PowerShell**. Accept the admin prompt. It is needed once,
-   to trust the signing certificate. Or from a PowerShell prompt in that folder:
-   `powershell -ExecutionPolicy Bypass -File .\Install.ps1`
-3. Open **ImmichDrive** from the Start menu and continue with [Setup](#setup-minimal) step 2.
+1. Download `Install.ps1`, `ImmichDrive.cer`, and the `.msix` for your PC (`x64` for most PCs, `ARM64` for Snapdragon/ARM devices) from the latest [release](https://github.com/Nathan-Wrpt/ImmichDrive/releases) into one folder.
+2. Right-click `Install.ps1`, then **Run with PowerShell**. Accept the admin prompt; it is needed once, to trust the signing certificate. Or from a PowerShell prompt in that folder: `powershell -ExecutionPolicy Bypass -File .\Install.ps1`
+3. If your PC doesn't have Microsoft's **Windows App Runtime 2** yet (ImmichDrive needs it to start), the script installs it from Microsoft.
+4. Open **ImmichDrive** from the Start menu and continue with [Setup](#setup) step 2.
 
-Take a photo on your phone, let it auto-sync to Immich, and then grab it straight from your
-computer's file picker — no need to open the Immich web UI, download anything by hand, or
-fill up your disk. When you actually open or attach a photo, ImmichDrive fetches just that
-file on demand and hands it to whatever app asked for it (great for attaching a recent photo
-to a Craigslist listing, an email, or a form).
+To update, download the newer release and run `Install.ps1` again; your settings are kept. **About > Check for updates** tells you when a new release is out.
+
+ImmichDrive collects no telemetry or crash reports.
+
+### Requirements
+
+- **Windows 11**, or **Windows 10 22H2** with updates from October 2024 or later, on x64 or ARM64. If Windows 10 will not install it, run Windows Update first.
+- **An Immich server** you can reach, and an **API key** from it.
+
+### Setup
+
+1. Install ImmichDrive from this fork's releases (see [Get it](#get-it)).
+2. Open ImmichDrive and enter:
+   - your **Immich server URL** (for example `https://photos.example.com`)
+   - an **API key** (Immich, then *Account Settings*, *API Keys*, *New API Key*) with the permissions below.
+3. Select **Test connection**, then **Connect**. Your drive appears in Explorer's navigation pane as *ImmichDrive*, like OneDrive.
+
+If your server requires a **client certificate (mTLS)**, import it into Windows under **Current User > Personal**, select **Refresh certificates** on the Connection page, and choose it under **Client certificate** before testing or connecting. ImmichDrive uses it for sync, downloads and Explorer thumbnails, and sends it only to your server. Enter your server's final https:// address, because redirects are not followed with a certificate. Certificates that ask for a password or PIN each time they are used are not supported yet.
+
+That's it: browse by date and open or attach any photo.
+
+#### API key permissions
+
+The key does **not** need *All permissions*. The Connection page lists the ones ImmichDrive uses, and [the permissions guide](docs/api-key-permissions.md) explains what each one enables. If **Test connection** rejects your key, check that it includes `user.read`.
+
+### Uninstall
+
+Uninstall ImmichDrive like any app. Nothing is deleted from your Immich server. The `ImmichDrive` folder that is left holds only photos you opened or kept on this PC, and can be deleted normally. Removing a folder left by version 0.1.50 or earlier takes one extra step; see [the uninstall guide](docs/uninstall.md).
 
 ## How it works
 
-ImmichDrive uses the same Windows mechanism as OneDrive and Dropbox, the **Cloud Files API**,
-to create *placeholder* files. They look and behave like normal files in Explorer (correct
-names, dates, and **thumbnails**) but take up **0 bytes** until you open one. Opening a file
-("hydrating" it) streams the original down from your Immich server in the background; closing
-and freeing space dehydrates it back to a placeholder.
+ImmichDrive uses the same Windows feature as OneDrive and Dropbox. Your photos appear as normal files in Explorer, with the right names, dates and thumbnails, and take no disk space until you open one. Opening a file downloads the original from your Immich server; **Free up space** turns it back into an online-only file.
 
-- **Organized the way you think about it** — `2026-06 June` date folders (newest first), plus
-  **Albums**, **Favorites**, and **Partners** folders that mirror Immich and stay in sync.
-- **Real thumbnails without downloading** — a lightweight shell extension fetches Immich's
-  small thumbnails so you can *see* your photos before opening them, with nothing on disk.
-- **Lives in the tray** — a single tray icon shows status (online / syncing) and lets you
-  open settings, refresh, or pause. No heavyweight background service.
-- **Quiet when your server isn't there** — if Immich can't be reached (it's down, you're off
-  the VPN, the laptop woke up early) the tray icon goes grey with an amber dot and the flyout
-  says so. It keeps retrying on its own and reconnects when the server comes back, or you can
-  hit **Try again**. No pop-ups, no sounds.
+Your API key is stored encrypted for your Windows account, never in plain text.
 
-## Setup (minimal)
+## Languages
 
-1. Install **ImmichDrive** from this fork's [releases](#installing-from-this-fork).
-2. Open **ImmichDrive** and enter:
-   - your **Immich server URL** (e.g. `https://photos.example.com`)
-   - an **API key** (Immich → *Account Settings → API Keys → New API Key*).
-3. Click **Test connection**, then **Connect**. Your drive appears in Explorer under
-   *ImmichDrive* (a sync-root entry in the navigation pane, like OneDrive).
+Available in English, Spanish, French, German, Simplified Chinese, Brazilian Portuguese and Japanese. ImmichDrive follows Windows' language unless you pick one in Settings. The folders it creates in File Explorer (Albums, Favorites, Partners, Upload and the month folders) keep their English names in every language. Translations are machine-generated.
 
-That's it — browse by date and double-click (or attach) any photo.
+## Developers
 
-## Requirements
-
-- **Windows 11** (build 22621 or newer): ImmichDrive relies on the Cloud Files API and modern shell thumbnails.
-- **An Immich server** you can reach (any reasonably recent version), and an **API key** from it.
-
-## Development
-
-Building from source, the MSIX packaging pipeline, and how the pieces fit together — the resident
-app, the thumbnail shell extension, the Cloud Files provider, and the on-disk index — are
-documented in **[DEVELOPMENT.md](DEVELOPMENT.md)**.
-
-ImmichDrive registers its Cloud Files sync root and its thumbnail handler from the package
-manifest, so it needs package identity (MSIX) to work at all and an unpackaged build is not a
-usable app. That is why this fork's releases ship signed MSIX packages rather than a loose exe.
-If you want to build your own copy from source, follow the steps in DEVELOPMENT.md.
+- [Development guide](docs/development.md): build, test, versioning, release and compatibility checks.
+- [Architecture](ARCHITECTURE.md): the two processes, the Cloud Files flow, thumbnails, and where data is stored.
+- [Packaging](docs/packaging.md): the MSIX, package identities, and the CI and Store workflows.
+- [Contributing](.github/CONTRIBUTING.md): issues, pull requests and the contributor license agreement.
 
 ## License
 
-Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): free for any
-**personal and other noncommercial use**, including modifying and redistributing it.
-**Commercial use is not permitted.** Copyright © 2026 Ryan Ewen.
+Copyright (c) 2026 Dynamic Solutions. Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE), free for personal and other noncommercial use.

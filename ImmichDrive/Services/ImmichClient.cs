@@ -1,6 +1,7 @@
 using ImmichDrive.Models;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 
 namespace ImmichDrive.Services;
@@ -10,9 +11,9 @@ public enum ImmichReachability
 {
     /// <summary>The server answered and accepted the API key.</summary>
     Ok,
-    /// <summary>The server answered but rejected the credentials (revoked or mistyped API key).</summary>
+    /// <summary>The server answered but rejected the key (revoked, mistyped, or missing user.read).</summary>
     Unauthorized,
-    /// <summary>No usable answer — server down, wrong URL, DNS/TLS failure, or a timeout.</summary>
+    /// <summary>No usable answer: server down, wrong URL, DNS/TLS failure, or a timeout.</summary>
     Unreachable,
 }
 
@@ -20,19 +21,60 @@ public enum ImmichReachability
 /// Thin Immich REST client: <c>x-api-key</c> auth, timeline enumeration, per-asset metadata,
 /// thumbnails, and ranged original downloads. Deliberately WinUI-free and reflection-light
 /// (uses <see cref="JsonDocument"/>, not typed deserialization) so it can be linked into the
-/// thumbnail shell extension and stay trim-safe. See <c>.claude/docs/immich-api.md</c>.
+/// thumbnail shell extension and stay trim-safe. See <c>docs/immich-api.md</c>.
 /// </summary>
 public sealed class ImmichClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly X509Certificate2? _clientCertificate;
 
     /// <summary>The normalized API base, e.g. <c>https://photos.example.com/api</c>.</summary>
     public string ApiBase { get; }
 
-    public ImmichClient(string serverUrl, string apiKey, TimeSpan? timeout = null)
+    /// <summary>
+    /// Called with the area ("albums", "partners") and the HTTP status when the server answers a list
+    /// request with an error, which these methods otherwise turn into an empty list. A 403 usually
+    /// means the key lacks that area's permission. Optional; this class stays free of logging so the
+    /// thumbnail provider can link it, and the app wires this to its log.
+    /// </summary>
+    public Action<string, int>? AreaRefused { get; init; }
+
+    /// <param name="serverUrl">The Immich server address, with or without the trailing <c>/api</c>.</param>
+    /// <param name="apiKey">Sent as <c>x-api-key</c> on every request.</param>
+    /// <param name="timeout">Per-request timeout; 100 seconds when null.</param>
+    /// <param name="clientCertificateThumbprint">
+    /// The client certificate (mTLS) to present, from Current User > Personal, or null or empty for
+    /// none. When set, the address must be https:// and redirects are not followed. Throws
+    /// <see cref="ClientCertificateException"/> when the certificate cannot be used, rather than
+    /// connecting without it.
+    /// </param>
+    public ImmichClient(string serverUrl, string apiKey, TimeSpan? timeout = null, string? clientCertificateThumbprint = null)
     {
         ApiBase = NormalizeApiBase(serverUrl);
-        _http = new HttpClient { Timeout = timeout ?? TimeSpan.FromSeconds(100) };
+        var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(clientCertificateThumbprint))
+            {
+                if (!Uri.TryCreate(ApiBase, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                {
+                    throw new ClientCertificateException(ClientCertificateProblem.RequiresHttps);
+                }
+
+                // Keep the selected client identity and API key on the configured server.
+                handler.AllowAutoRedirect = false;
+                _clientCertificate = ClientCertificates.Load(clientCertificateThumbprint);
+                handler.ClientCertificates.Add(_clientCertificate);
+            }
+            // Default Windows server certificate and hostname verification remain enabled.
+            _http = new HttpClient(handler) { Timeout = timeout ?? TimeSpan.FromSeconds(100) };
+        }
+        catch
+        {
+            handler.Dispose();
+            _clientCertificate?.Dispose();
+            throw;
+        }
         _http.DefaultRequestHeaders.Add("x-api-key", apiKey);
         _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
     }
@@ -41,14 +83,22 @@ public sealed class ImmichClient : IDisposable
     public static string NormalizeApiBase(string serverUrl)
     {
         string s = (serverUrl ?? "").Trim().TrimEnd('/');
-        if (s.Length == 0) return s;
-        if (!s.EndsWith("/api", StringComparison.OrdinalIgnoreCase)) s += "/api";
+        if (s.Length == 0)
+        {
+            return s;
+        }
+
+        if (!s.EndsWith("/api", StringComparison.OrdinalIgnoreCase))
+        {
+            s += "/api";
+        }
+
         return s;
     }
 
     /// <summary>
     /// Pings <c>/users/me</c> and reports whether the server answered and accepted the key.
-    /// Never throws (except on caller cancellation) — the two failure modes are deliberately
+    /// Never throws (except on caller cancellation); the two failure modes are deliberately
     /// distinguished so the UI can say "server is down" (retry later) rather than
     /// "check your API key" (the user has to act). See <see cref="ImmichReachability"/>.
     /// </summary>
@@ -58,8 +108,15 @@ public sealed class ImmichClient : IDisposable
         {
             using var resp = await _http.GetAsync($"{ApiBase}/users/me", ct);
             if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
                 return (ImmichReachability.Unauthorized, null);
-            if (!resp.IsSuccessStatusCode) return (ImmichReachability.Unreachable, null);
+            }
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (ImmichReachability.Unreachable, null);
+            }
+
             await using var stream = await resp.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             var root = doc.RootElement;
@@ -78,14 +135,24 @@ public sealed class ImmichClient : IDisposable
 
     private static string BucketQuery(string? userId, bool? isFavorite, string? albumId = null)
     {
-        // An album timeline is scoped by albumId alone — the isArchived/isTrashed filters would drop
+        // An album timeline is scoped by albumId alone: the isArchived/isTrashed filters would drop
         // assets the album legitimately contains, so its count wouldn't match the album's assetCount.
         if (!string.IsNullOrEmpty(albumId))
+        {
             return "size=MONTH&albumId=" + Uri.EscapeDataString(albumId);
+        }
 
         string q = "size=MONTH&isTrashed=false&isArchived=false";
-        if (!string.IsNullOrEmpty(userId)) q += "&userId=" + Uri.EscapeDataString(userId);
-        if (isFavorite == true) q += "&isFavorite=true";
+        if (!string.IsNullOrEmpty(userId))
+        {
+            q += "&userId=" + Uri.EscapeDataString(userId);
+        }
+
+        if (isFavorite == true)
+        {
+            q += "&isFavorite=true";
+        }
+
         return q;
     }
 
@@ -105,7 +172,9 @@ public sealed class ImmichClient : IDisposable
             int count = el.TryGetProperty("count", out var c) && c.TryGetInt32(out var ci) ? ci : 0;
             if (tb != null && DateTimeOffset.TryParse(tb, System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var dto))
+            {
                 result.Add(new BucketRef(tb, dto, count));
+            }
         }
         // Newest first (the API usually returns this order already).
         result.Sort((a, b) => b.Date.CompareTo(a.Date));
@@ -115,7 +184,7 @@ public sealed class ImmichClient : IDisposable
     /// <summary>
     /// Assets in a month bucket, normalized from either the columnar (struct-of-arrays) or
     /// the legacy array response shape. <paramref name="rawTimeBucket"/> MUST be the exact key
-    /// returned by <see cref="GetBucketsAsync"/> — reformatting it (e.g. shifting to UTC) makes
+    /// returned by <see cref="GetBucketsAsync"/>: reformatting it (e.g. shifting to UTC) makes
     /// the server return an empty bucket.
     /// </summary>
     public async Task<List<ImmichAsset>> GetBucketAssetsAsync(string rawTimeBucket, string? userId = null, bool? isFavorite = null, string? albumId = null, CancellationToken ct = default)
@@ -143,11 +212,21 @@ public sealed class ImmichClient : IDisposable
                 Type = GetStr(el, "type") ?? "IMAGE",
                 OriginalFileName = GetStr(el, "originalFileName") ?? "",
             };
-            if (DateTimeOffset.TryParse(GetStr(el, "fileCreatedAt"), out var dto)) a.FileCreatedAt = dto;
+            if (DateTimeOffset.TryParse(GetStr(el, "fileCreatedAt"), out var dto))
+            {
+                a.FileCreatedAt = dto;
+            }
+
             if (el.TryGetProperty("exifInfo", out var exif) && exif.ValueKind == JsonValueKind.Object &&
                 exif.TryGetProperty("fileSizeInByte", out var sz) && sz.TryGetInt64(out var szv))
+            {
                 a.FileSizeBytes = szv;
-            if (!string.IsNullOrEmpty(a.Id)) list.Add(a);
+            }
+
+            if (!string.IsNullOrEmpty(a.Id))
+            {
+                list.Add(a);
+            }
         }
         return list;
     }
@@ -156,7 +235,9 @@ public sealed class ImmichClient : IDisposable
     {
         var list = new List<ImmichAsset>();
         if (!obj.TryGetProperty("id", out var ids) || ids.ValueKind != JsonValueKind.Array)
+        {
             return list;
+        }
 
         var idArr = ids.EnumerateArray().ToArray();
         string[]? created = GetArray(obj, "fileCreatedAt");
@@ -167,18 +248,34 @@ public sealed class ImmichClient : IDisposable
         for (int i = 0; i < idArr.Length; i++)
         {
             var a = new ImmichAsset { Id = idArr[i].GetString() ?? "" };
-            if (a.Id.Length == 0) continue;
+            if (a.Id.Length == 0)
+            {
+                continue;
+            }
 
             if (created != null && i < created.Length && DateTimeOffset.TryParse(created[i], out var dto))
+            {
                 a.FileCreatedAt = dto;
+            }
 
             bool image = true;
-            if (isImage != null && i < isImage.Length && isImage[i].ValueKind == JsonValueKind.False) image = false;
+            if (isImage != null && i < isImage.Length && isImage[i].ValueKind == JsonValueKind.False)
+            {
+                image = false;
+            }
             else if (durations != null && i < durations.Length && durations[i].ValueKind == JsonValueKind.String &&
-                     durations[i].GetString() is { Length: > 0 } d && d != "0:00:00.00000") image = false;
+                     durations[i].GetString() is { Length: > 0 } d && d != "0:00:00.00000")
+            {
+                image = false;
+            }
+
             a.Type = image ? "IMAGE" : "VIDEO";
 
-            if (names != null && i < names.Length && !string.IsNullOrEmpty(names[i])) a.OriginalFileName = names[i]!;
+            if (names != null && i < names.Length && !string.IsNullOrEmpty(names[i]))
+            {
+                a.OriginalFileName = names[i]!;
+            }
+
             list.Add(a);
         }
         return list;
@@ -192,15 +289,27 @@ public sealed class ImmichClient : IDisposable
     {
         var result = new List<PartnerRef>();
         using var resp = await _http.GetAsync($"{ApiBase}/partners?direction=shared-with", ct);
-        if (!resp.IsSuccessStatusCode) return result;
+        if (!resp.IsSuccessStatusCode)
+        {
+            AreaRefused?.Invoke("partners", (int)resp.StatusCode);
+            return result;
+        }
+
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array) return result;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+
         foreach (var el in doc.RootElement.EnumerateArray())
         {
             string? id = GetStr(el, "id");
             string name = GetStr(el, "name") ?? GetStr(el, "email") ?? "Partner";
-            if (!string.IsNullOrEmpty(id)) result.Add(new PartnerRef(id, name));
+            if (!string.IsNullOrEmpty(id))
+            {
+                result.Add(new PartnerRef(id, name));
+            }
         }
         return result;
     }
@@ -213,15 +322,27 @@ public sealed class ImmichClient : IDisposable
     {
         var result = new List<AlbumRef>();
         using var resp = await _http.GetAsync($"{ApiBase}/albums", ct);
-        if (!resp.IsSuccessStatusCode) return result;
+        if (!resp.IsSuccessStatusCode)
+        {
+            AreaRefused?.Invoke("albums", (int)resp.StatusCode);
+            return result;
+        }
+
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array) return result;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+
         foreach (var el in doc.RootElement.EnumerateArray())
         {
             string? id = GetStr(el, "id");
             string? name = GetStr(el, "albumName");
-            if (!string.IsNullOrEmpty(id)) result.Add(new AlbumRef(id, name ?? "Album"));
+            if (!string.IsNullOrEmpty(id))
+            {
+                result.Add(new AlbumRef(id, name ?? "Album"));
+            }
         }
         return result;
     }
@@ -229,8 +350,8 @@ public sealed class ImmichClient : IDisposable
     /// <summary>
     /// Assets of an album, newest first. Immich v3 dropped the embedded <c>assets</c> array from
     /// <c>GET /albums/{id}</c> (even with <c>withoutAssets=false</c>), so the source is now the
-    /// album-scoped timeline (<c>/timeline/bucket?albumId=</c>). That payload is columnar — it carries
-    /// no size and usually no name — so the caller resolves those from the index (the album asset's
+    /// album-scoped timeline (<c>/timeline/bucket?albumId=</c>). That payload is columnar: it carries
+    /// no size and usually no name, so the caller resolves those from the index (the album asset's
     /// timeline copy) or enriches over the network.
     /// </summary>
     public async Task<List<ImmichAsset>> GetAlbumAssetsAsync(string albumId, CancellationToken ct = default)
@@ -251,14 +372,24 @@ public sealed class ImmichClient : IDisposable
         try
         {
             using var resp = await _http.GetAsync($"{ApiBase}/assets/{a.Id}", ct);
-            if (!resp.IsSuccessStatusCode) return;
+            if (!resp.IsSuccessStatusCode)
+            {
+                return;
+            }
+
             await using var stream = await resp.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             var el = doc.RootElement;
-            if (string.IsNullOrEmpty(a.OriginalFileName)) a.OriginalFileName = GetStr(el, "originalFileName") ?? a.OriginalFileName;
+            if (string.IsNullOrEmpty(a.OriginalFileName))
+            {
+                a.OriginalFileName = GetStr(el, "originalFileName") ?? a.OriginalFileName;
+            }
+
             if (a.FileSizeBytes == 0 && el.TryGetProperty("exifInfo", out var exif) && exif.ValueKind == JsonValueKind.Object &&
                 exif.TryGetProperty("fileSizeInByte", out var sz) && sz.TryGetInt64(out var szv))
+            {
                 a.FileSizeBytes = szv;
+            }
         }
         catch { /* best effort */ }
     }
@@ -291,7 +422,11 @@ public sealed class ImmichClient : IDisposable
         try
         {
             using var resp = await _http.GetAsync($"{ApiBase}/assets/{assetId}/thumbnail?size={size}", ct);
-            if (!resp.IsSuccessStatusCode) return null;
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
             return await resp.Content.ReadAsByteArrayAsync(ct);
         }
         catch { return null; }
@@ -329,5 +464,9 @@ public sealed class ImmichClient : IDisposable
         obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array
             ? v.EnumerateArray().ToArray() : null;
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _clientCertificate?.Dispose();
+    }
 }
